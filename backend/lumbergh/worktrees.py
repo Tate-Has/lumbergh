@@ -18,9 +18,7 @@ from tinydb import Query
 
 from lumbergh.db_utils import get_worktrees_db
 from lumbergh.git_utils import (
-    create_worktree as _git_create_worktree,
-)
-from lumbergh.git_utils import (
+    branch_merged_into,
     get_porcelain_status,
     get_repo,
     get_worktree_container_path,
@@ -29,6 +27,9 @@ from lumbergh.git_utils import (
     list_worktrees,
     resolve_spawn_base,
     sanitize_branch_for_path,
+)
+from lumbergh.git_utils import (
+    create_worktree as _git_create_worktree,
 )
 from lumbergh.git_utils import (
     remove_worktree as _git_remove_worktree,
@@ -624,6 +625,32 @@ def reap(
         "commits": commits,
         "processes_killed": processes_killed,
     }
+
+
+def settle_branch(
+    parent: Path, branch: str, base: str | None, *, force: bool, dry_run: bool = False
+) -> dict:
+    """Delete a reaped worker's local branch only when that loses nothing, and say so.
+
+    Run after the worktree is gone (git refuses to delete a checked-out branch). The
+    bar is "merged into its base", not reap's "landed": a branch that was only pushed
+    has landed on its own remote copy, and silently dropping the local one is how an
+    unmerged PR's branch goes missing. ``force`` deletes regardless, as asked.
+    """
+    merged_into = branch_merged_into(parent, branch, base)
+    if not (force or merged_into):
+        return {
+            "name": branch,
+            "status": "kept",
+            "reason": f"not merged into {base or 'the default branch'}; pass --force to delete it",
+        }
+    if dry_run:
+        return {"name": branch, "status": "would delete"}
+    try:
+        get_repo(parent).git.branch("-D", branch)
+    except GitCommandError as e:
+        return {"name": branch, "status": "kept", "reason": f"git refused: {e.stderr.strip()}"}
+    return {"name": branch, "status": "deleted"}
 
 
 def parent_repo_of(worktree: Path) -> Path:

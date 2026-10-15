@@ -1088,6 +1088,55 @@ def test_spawn_unwinds_fully_when_the_brief_never_delivers(client, tmp_path, mon
     assert removed == [Path(tmp_path / "wt")]
 
 
+@pytest.mark.parametrize("create_branch", [True, False])
+def test_failed_spawn_drops_the_branch_only_if_it_made_it(
+    client, tmp_path, monkeypatch, create_branch
+):
+    """A `--new` spawn made its branch with `worktree add -b`; leaving it behind turns
+    every retry into "Branch already exists". Without `--new` the branch was there
+    first, and the unwind must never take it."""
+    brief = tmp_path / "b.md"
+    brief.write_text("do the thing")
+    (tmp_path / ".git").mkdir()
+    reaped = {}
+
+    monkeypatch.setattr("lumbergh.routers.sessions.get_live_sessions", dict)
+    monkeypatch.setattr(
+        bill.worktrees,
+        "create",
+        lambda *a, **kw: {"path": str(tmp_path / "wt"), "links_applied": []},  # noqa: ARG005
+    )
+    monkeypatch.setattr(bill, "create_tmux_session", lambda *a, **kw: None)  # noqa: ARG005
+    monkeypatch.setattr(bill, "_store_session", lambda **kw: None)  # noqa: ARG005
+    monkeypatch.setattr(
+        bill,
+        "_deliver_brief",
+        lambda *a, **kw: bill.DeliveryResult(False, "worker never reached a ready input prompt"),  # noqa: ARG005
+    )
+    monkeypatch.setattr(bill, "kill_tmux_session", lambda _s: True)
+
+    def record_reap(_path, **kw):
+        reaped.update(kw)
+        return {"status": "removed"}
+
+    monkeypatch.setattr(bill.worktrees, "reap", record_reap)
+    monkeypatch.setattr(bill.worktrees, "remove_entry", lambda _p: None)
+
+    r = client.post(
+        "/api/bill/spawn",
+        json={
+            "repo": str(tmp_path),
+            "branch": "feat/x",
+            "kind": "ship",
+            "brief_path": str(brief),
+            "create_branch": create_branch,
+        },
+    )
+
+    assert r.status_code == 400
+    assert reaped["rm_branch"] is create_branch
+
+
 def test_spawn_unwinds_fully_when_storing_the_session_raises(client, tmp_path, monkeypatch):
     """Recording the task has its own stage: "check tmux" is the wrong advice for a
     caller whose session store is broken."""
