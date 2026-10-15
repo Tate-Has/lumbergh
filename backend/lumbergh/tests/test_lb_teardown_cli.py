@@ -296,3 +296,69 @@ def test_teardown_dry_run_says_what_it_would_kill(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert rc == 0
     assert "would kill: r:issue-784 — 1379330 granian app.main:app" in out
+
+
+def test_teardown_that_matches_nothing_exits_non_zero(monkeypatch, capsys):
+    detail = {
+        "stage": "run",
+        "error": "no workers in run `w`",
+        "help": "--run takes the id given to `lb spawn --run`; try `lb teardown --session w`",
+    }
+    monkeypatch.setattr(
+        teardown_cli, "_request", lambda _m, _p, **_kw: _Resp({"detail": detail}, status=400)
+    )
+
+    rc = teardown_cli.run({"--run": "w"})
+    out = capsys.readouterr().out
+
+    assert rc == 1
+    assert "no workers in run" in out
+    assert "--session w" in out
+
+
+def test_teardown_posts_session(monkeypatch):
+    captured = {}
+
+    def fake_request(_m, _p, **kw):
+        captured["json"] = kw.get("json")
+        return _Resp({"session": ["w"], "results": [], "refused": []})
+
+    monkeypatch.setattr(teardown_cli, "_request", fake_request)
+    rc = teardown_cli.run({"--session": ["w"]})
+
+    assert rc == 0
+    assert captured["json"]["session"] == ["w"]
+    assert "run" not in captured["json"]
+
+
+def test_teardown_says_which_branches_it_kept_and_why(monkeypatch, capsys):
+    monkeypatch.setattr(
+        teardown_cli,
+        "_request",
+        lambda _m, _p, **_kw: _Resp(
+            {
+                "session": ["w"],
+                "results": [
+                    {
+                        "target": "w",
+                        "killed": True,
+                        "reaped": "removed",
+                        "landed": True,
+                        "commits": 1,
+                        "branch": {
+                            "name": "w",
+                            "status": "kept",
+                            "reason": "not merged into master; pass --force to delete it",
+                        },
+                    }
+                ],
+                "refused": [],
+            }
+        ),
+    )
+
+    rc = teardown_cli.run({"--session": ["w"]})
+    out = capsys.readouterr().out
+
+    assert rc == 0
+    assert "branch kept: w — not merged into master" in out

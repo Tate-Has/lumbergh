@@ -54,7 +54,7 @@ FLAGS = {
     "batch": {"--repo", "--run", "--briefs", "--kind", "--base", "--session", "--delivery"},
     "init": {"--repo", "--delivery", "--smoke", "--dep-sync"},
     "land": {"--run", "--onto", "--push", "--smoke", "--skip-smoke"},
-    "teardown": {"--run", "--force", "--dry-run"},
+    "teardown": {"--run", "--session", "--force", "--dry-run"},
     "babysit": {"--session", "--stop", "--list", "--refresh"},
     "brief": {"--name", "--file", "--json"},
     "report": {
@@ -92,7 +92,7 @@ _BOOL_FLAGS = {
 # repeat is a mistake and last-wins is the right reading.
 _REPEATABLE_FLAGS = {
     "land": {"--run"},
-    "teardown": {"--run"},
+    "teardown": {"--run", "--session"},
     # A report may have found more than one thing it could not determine, and each is
     # a separate question to put to the user. Last-wins would silently drop the rest.
     "report": {"--open-question"},
@@ -135,7 +135,11 @@ _COMMAND_HELP = {
         "lb land --run <id> [--run <id> …] [--onto <base>] [--push] "
         "[--smoke '<cmd>'] [--skip-smoke]  (repeat --run to land several runs in one push)"
     ),
-    "teardown": "lb teardown --run <id> [--run <id> …] [--dry-run] [--force]",
+    "teardown": (
+        "lb teardown --run <id> [--run <id> …] | --session <name> [--session <name> …] "
+        "[--dry-run] [--force]  (--run is the id from `lb spawn/batch --run`; a worker "
+        "spawned without one is torn down by --session)"
+    ),
     "init": (
         "lb init --repo <path> [--delivery pr|branch|commit] [--smoke '<cmd>'] "
         "[--dep-sync '<install cmd>']"

@@ -27,12 +27,26 @@ def _report_processes(results: list[dict], dry: bool) -> None:
             _emit(f"{verb}: {r['target']} — {proc['pid']} {cmd[:100]}{'…' * (len(cmd) > 100)}")
 
 
-def run(flags: dict) -> int:
-    if not flags.get("--run"):
-        return _err("--run required", _HELP, 2)
+def _report_branches(results: list[dict]) -> None:
+    """A branch kept is not a failure, but it is the one thing left behind on purpose:
+    say which, and what would have deleted it."""
+    for r in results:
+        branch = r.get("branch") or {}
+        if branch.get("status") == "kept":
+            _emit(f"branch kept: {branch['name']} — {branch.get('reason', 'not deleted')}")
+        elif branch.get("status") in ("deleted", "would delete"):
+            _emit(f"branch {branch['status']}: {branch['name']}")
 
+
+def run(flags: dict) -> int:
+    if not flags.get("--run") and not flags.get("--session"):
+        return _err("--run or --session required", _HELP, 2)
+
+    # `--run` names a run id (from `lb spawn/batch --run`); `--session` names a worker
+    # that has none. Only what was given is sent: an empty one would match nothing.
     body = {
-        "run": flags["--run"],
+        **({"run": flags["--run"]} if flags.get("--run") else {}),
+        **({"session": flags["--session"]} if flags.get("--session") else {}),
         "force": "--force" in flags,
         "dry_run": "--dry-run" in flags,
         "caller_pid": os.getpid(),
@@ -45,7 +59,11 @@ def run(flags: dict) -> int:
         )
 
     d = resp.json()
-    header = [("run", d["run"]), ("refused", str(len(d["refused"])))]
+    header = [
+        *([("run", d["run"])] if d.get("run") else []),
+        *([("session", ", ".join(d["session"]))] if d.get("session") else []),
+        ("refused", str(len(d["refused"]))),
+    ]
     if d.get("dry_run"):
         header.append(("dry run", "nothing was killed or reaped"))
     _emit(render_object(header))
@@ -92,6 +110,7 @@ def run(flags: dict) -> int:
             + ", ".join(unknown)
             + " — could not tell; do not treat as landed or as lost without looking"
         )
+    _report_branches(d["results"])
     if d["refused"]:
         _emit(
             "note: "

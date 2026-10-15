@@ -2411,6 +2411,52 @@ def head_landed_state(cwd: Path, base: str | None = None) -> dict:
     return {"landed": landed, "commits": commits, "base": refs[0]}
 
 
+def branch_merged_into(repo_path: Path, branch: str, base: str | None = None) -> str | None:
+    """The base ref ``branch`` is already merged into, or ``None`` if none holds it.
+
+    Stricter than ``head_landed_state``, which also counts the branch's own remote
+    copy: a pushed-but-unmerged branch has landed somewhere, but deleting it locally
+    is only safe to do unasked once its base holds the work. ``git cherry`` catches a
+    rebase or a single-commit squash; a trial merge that leaves the base's tree
+    unchanged catches any squash merge, whatever it was squashed from.
+    """
+    candidates = [f"origin/{base}", base] if base else []
+    default = default_base_ref(repo_path)
+    if default != "HEAD":
+        candidates += [default, default.removeprefix("origin/")]
+    for ref in dict.fromkeys(candidates):
+        if not _ref_exists(repo_path, ref):
+            continue
+        cherry = subprocess.run(
+            ["git", "-C", str(repo_path), "cherry", ref, branch],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if cherry.returncode == 0 and not any(
+            line.startswith("+") for line in cherry.stdout.splitlines()
+        ):
+            return ref
+        merged = subprocess.run(
+            ["git", "-C", str(repo_path), "merge-tree", "--write-tree", ref, branch],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        tree = subprocess.run(
+            ["git", "-C", str(repo_path), "rev-parse", f"{ref}^{{tree}}"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if (
+            merged.returncode == tree.returncode == 0
+            and merged.stdout.split()[:1] == tree.stdout.split()[:1]
+        ):
+            return ref
+    return None
+
+
 def remove_worktree(repo_path: Path, worktree_path: Path, force: bool = False) -> dict:
     """
     Remove a git worktree.

@@ -692,7 +692,7 @@ def _try_cleanup(cleanup: Callable[[], None], description: str) -> bool:
         return False
 
 
-def _unwind(workdir: Path, *, target: str | None = None) -> None:
+def _unwind(workdir: Path, *, target: str | None = None, rm_branch: bool = False) -> None:
     """Undo partial spawn work. ``target`` is None when the tmux container never
     started, so a stage-``"session"`` failure doesn't try to kill one that
     doesn't exist; the worktree is always fresh at this point, so the reap
@@ -707,11 +707,15 @@ def _unwind(workdir: Path, *, target: str | None = None) -> None:
     ``lb fleet`` and to reconcile — while ``_try_cleanup`` reported success and the
     "manual cleanup may be needed" help never fired. Raising here is what routes it
     into that help text.
+
+    ``rm_branch`` is for a spawn that made its own branch (``--new``): left behind, it
+    turns every retry into "Branch already exists". It must stay False for a branch
+    that existed before the spawn — that one was never ours to delete.
     """
     if target is not None:
         session, window = parse_target(target)
         kill_tmux_window(target) if window else kill_tmux_session(session)
-    reaped = worktrees.reap(workdir, force=True)
+    reaped = worktrees.reap(workdir, force=True, rm_branch=rm_branch)
     if reaped.get("error"):
         raise RuntimeError(f"could not remove the worktree at {workdir}: {reaped['error']}")
     worktrees.remove_entry(workdir)
@@ -724,6 +728,7 @@ def _unwind_and_fail(
     workdir: Path,
     *,
     target: str | None = None,
+    rm_branch: bool = False,
 ) -> HTTPException:
     """Unwind partial work and raise the stage's 400 — without letting a cleanup
     failure replace the diagnostic that got us here. If ``_unwind`` itself raises
@@ -732,7 +737,8 @@ def _unwind_and_fail(
     since that's exactly when a human needs to step in.
     """
     if not _try_cleanup(
-        lambda: _unwind(workdir, target=target), f"unwind for stage {stage} at {workdir}"
+        lambda: _unwind(workdir, target=target, rm_branch=rm_branch),
+        f"unwind for stage {stage} at {workdir}",
     ):
         help_text += (
             " Cleanup of the partially-created task also failed; manual cleanup may be needed."
@@ -919,7 +925,11 @@ def spawn(body: SpawnBody):
             create_tmux_session(name, workdir, launch_command=launch)
     except (RuntimeError, OSError) as e:
         raise _unwind_and_fail(
-            "session", f"could not start the worker: {e}", "check tmux, then retry", workdir
+            "session",
+            f"could not start the worker: {e}",
+            "check tmux, then retry",
+            workdir,
+            rm_branch=body.create_branch,
         )
 
     if not body.into:
@@ -942,6 +952,7 @@ def spawn(body: SpawnBody):
                 "check the session store, then retry",
                 workdir,
                 target=target,
+                rm_branch=body.create_branch,
             )
 
     try:
@@ -953,6 +964,7 @@ def spawn(body: SpawnBody):
             "check tmux, then retry",
             workdir,
             target=target,
+            rm_branch=body.create_branch,
         )
 
     if not delivery.delivered:
@@ -962,6 +974,7 @@ def spawn(body: SpawnBody):
             "inspect the worker's terminal with `lb read --source pane`, then retry",
             workdir,
             target=target,
+            rm_branch=body.create_branch,
         )
 
     base = created.get("base") or {}
@@ -1583,36 +1596,112 @@ def _assemble_and_land(
 class TeardownBody(BaseModel):
     # Repeatable, so the run set that landed together is the run set torn down together —
     # anything less leaves the combined batch branch behind with nothing naming it.
-    run: str | list[str]
+    run: str | list[str] | None = None
+    # A worker spawned without `--run` has no run to name — it is addressed by its
+    # target (the session it runs in) instead. Repeatable for the same reason.
+    session: str | list[str] | None = None
     force: bool = False
     dry_run: bool = False
     # See ReapBody.caller_pid: an overseer can be sitting in a worktree it tears down.
     caller_pid: int | None = None
 
 
+_RUN_HELP = (
+    "`--run` takes the id given to `lb spawn --run` or `lb batch --run` "
+    "(`lb fleet --json` shows each worker's `run`); a worker spawned without one has "
+    "no run — tear it down by its session with `lb teardown --session <name>`"
+)
+
+
+def _teardown_members(body: TeardownBody) -> tuple[list[str], list[dict], set[str]]:
+    """Every worker the request names, and which of them it named by session.
+
+    Anything that names no worker is a 400, never an empty success: a teardown that
+    matched nothing used to print a clean header and exit 0, which reads as done.
+    """
+    run_ids = run_groups.normalize(body.run or [])
+    sessions = run_groups.normalize(body.session or [])
+    if not run_ids and not sessions:
+        raise _fail("run", "nothing to tear down", "pass --run <id> or --session <name>")
+    members, empty = run_groups.group_members(run_ids, run_members)
+    if empty:
+        targets = {e.get("target") for e in worktrees.all_entries()}
+        misnamed = [r for r in empty if r in targets]
+        raise _fail(
+            "run",
+            f"no workers in run{'s' if len(empty) > 1 else ''} `{'`, `'.join(empty)}`",
+            (
+                f"`{misnamed[0]}` is a worker's session, not a run: "
+                f"`lb teardown --session {misnamed[0]}`"
+            )
+            if misnamed
+            else _RUN_HELP,
+        )
+    by_session: set[str] = set()
+    for name in sessions:
+        found = [e for e in worktrees.all_entries() if e.get("target") == name]
+        if not found:
+            raise _fail(
+                "session",
+                f"no worker in session `{name}`",
+                "`lb fleet` lists the workers lumbergh tracks",
+            )
+        by_session.update(e["path"] for e in found)
+        members.extend(e for e in found if e["path"] not in {m["path"] for m in members})
+    return run_ids, members, by_session
+
+
 @router.post("/teardown")
 def teardown(body: TeardownBody):
-    """Kill each run member's window and reap its worktree; refuse unlanded work."""
-    run_ids = run_groups.normalize(body.run)
-    members, _empty = run_groups.group_members(run_ids, run_members)
+    """Kill each named worker's window and reap its worktree; refuse unlanded work.
+
+    Workers named by ``--session`` keep their branch unless it is merged into its base
+    or the caller forced it: nothing in lumbergh landed them, so "landed" may only mean
+    "pushed", and the branch may be the one an open PR still points at.
+    """
+    run_ids, members, by_session = _teardown_members(body)
     results, refused = [], []
     for m in members:
         target = m.get("target")
         killed = False
+        settle = m["path"] in by_session and bool(m.get("branch"))
         if body.dry_run:
             readiness = worktrees.reap_readiness(Path(m["path"]), caller_pid=body.caller_pid)
             if readiness["blocker"]:
                 refused.append({"target": target, "reason": readiness["blocker"]})
+            row = {
+                "target": target,
+                "killed": False,
+                "reaped": "dry-run",
+                "landed": readiness["landed"],
+                "commits": readiness["commits"],
+                # What a real teardown would kill: processes the worker left running
+                # inside its worktree, which otherwise outlive the tree itself.
+                "processes": readiness["processes"],
+            }
+            if settle:
+                row["branch"] = worktrees.settle_branch(
+                    Path(m["parent_repo"]),
+                    m["branch"],
+                    m.get("base_branch"),
+                    force=body.force,
+                    dry_run=True,
+                )
+            results.append(row)
+            continue
+        readiness = worktrees.reap_readiness(Path(m["path"]), caller_pid=body.caller_pid)
+        if not body.force and readiness.get("blocker"):
+            # Refused before anything is killed: a worker whose work would be lost is
+            # left running, so its operator can still look at it.
+            refused.append({"target": target, "reason": readiness["blocker"]})
             results.append(
                 {
                     "target": target,
                     "killed": False,
-                    "reaped": "dry-run",
-                    "landed": readiness["landed"],
-                    "commits": readiness["commits"],
-                    # What a real teardown would kill: processes the worker left running
-                    # inside its worktree, which otherwise outlive the tree itself.
-                    "processes": readiness["processes"],
+                    "reaped": "refused",
+                    "landed": readiness.get("landed"),
+                    "commits": readiness.get("commits"),
+                    "processes": [],
                 }
             )
             continue
@@ -1624,13 +1713,21 @@ def teardown(body: TeardownBody):
             # worktree that no longer exists.
             killed = kill_tmux_window(target) if window is not None else kill_tmux_session(session)
         reap = worktrees.reap(
-            Path(m["path"]), force=body.force, rm_branch=True, caller_pid=body.caller_pid
+            Path(m["path"]), force=body.force, rm_branch=not settle, caller_pid=body.caller_pid
         )
         if reap.get("status") != "removed":
             # Two refusals with one message is how `--force` became reflex: say which.
             refused.append({"target": target, "reason": reap.get("reason", "error")})
+        branch = (
+            worktrees.settle_branch(
+                Path(m["parent_repo"]), m["branch"], m.get("base_branch"), force=body.force
+            )
+            if settle and reap.get("status") == "removed"
+            else None
+        )
         results.append(
             {
+                **({"branch": branch} if branch else {}),
                 "target": target,
                 "killed": killed,
                 "reaped": reap.get("status"),
@@ -1648,11 +1745,15 @@ def teardown(body: TeardownBody):
         )
     # Drop the batch branch a prior no-push `land` left behind (a no-op if there
     # was none, or if a member's repo has no such branch).
-    for repo_path in {m.get("parent_repo") for m in members} if not body.dry_run else set():
+    # Only runs have one; a session-only teardown must not go looking for `batch-`.
+    for repo_path in (
+        {m.get("parent_repo") for m in members} if run_ids and not body.dry_run else set()
+    ):
         if repo_path:
             land.delete_batch(Path(repo_path), run_groups.batch_branch(run_ids))
     return {
         **_run_identity(run_ids),
+        "session": run_groups.normalize(body.session or []),
         "dry_run": body.dry_run,
         "results": results,
         "refused": refused,
