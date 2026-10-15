@@ -18,7 +18,8 @@ from lumbergh.activity.resolve import resolve_adapter
 from lumbergh.activity.resolve import session_meta as _meta
 from lumbergh.detect import regions
 from lumbergh.idle_monitor import idle_monitor, tmux_ref
-from lumbergh.tmux_pty import capture_pane_text, send_text
+from lumbergh.spawn_delivery import submit_prompt
+from lumbergh.tmux_pty import capture_pane_text
 
 router = APIRouter(prefix="/api/agent")
 
@@ -209,8 +210,9 @@ async def prompt(name: str, body: PromptBody):
 
         engage_overseer(name)
     before = _state(name)
-    if not send_text(tmux_ref(name), body.text):
-        raise HTTPException(status_code=500, detail={"error": f"failed to send to {name}"})
+    # Blocks for the Enter delay and any nudges, so off the event loop. None means
+    # the pane is not an agent TUI whose input box can be checked.
+    submitted = await asyncio.to_thread(submit_prompt, tmux_ref(name), body.text)
     changed = False
     if body.wait:
         deadline = time.monotonic() + 30
@@ -219,4 +221,10 @@ async def prompt(name: str, body: PromptBody):
                 changed = True
                 break
             await asyncio.sleep(0.25)
-    return {"session": name, "sent": body.text, "state": _state(name), "changed": changed}
+    return {
+        "session": name,
+        "sent": body.text,
+        "submitted": submitted,
+        "state": _state(name),
+        "changed": changed,
+    }

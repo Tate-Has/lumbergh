@@ -15,6 +15,8 @@ import re
 import struct
 import subprocess
 import sys
+import time
+import uuid
 from collections.abc import Callable
 
 import libtmux
@@ -441,25 +443,49 @@ def build_pane_commands_lookup() -> Callable[[str], set[str]]:
     return lookup
 
 
-def send_text(session_name: str, text: str) -> bool:
-    """Type a line of input into the session's pane (literal text, then Enter)."""
+PASTE_THRESHOLD = 128
+ENTER_DELAY = 0.15
+
+
+def send_text(session_name: str, text: str, *, sleep: Callable[[float], None] = time.sleep) -> bool:
+    """Type a line of input into the session's pane (the text, then Enter).
+
+    A long burst from ``send-keys -l`` reads as a paste to Claude Code, and an Enter
+    a few ms behind it lands inside that paste as a newline rather than a submit. So
+    long or multi-line text goes in as a bracketed paste, whose end is explicit, and
+    the Enter follows as its own key press after a beat.
+    """
+    text = text.rstrip("\n")
+    if not text:
+        typing = []  # Enter alone: submits whatever is already sitting in the box
+    elif len(text) > PASTE_THRESHOLD or "\n" in text:
+        buf = f"lumbergh-{uuid.uuid4().hex[:8]}"
+        typing = [
+            (["load-buffer", "-b", buf, "-"], text),
+            (["paste-buffer", "-t", session_name, "-b", buf, "-d", "-p"], None),
+        ]
+    else:
+        typing = [(["send-keys", "-t", session_name, "-l", "--", text], None)]
     try:
-        for args in (
-            ["send-keys", "-t", session_name, "-l", "--", text],
-            ["send-keys", "-t", session_name, "Enter"],
-        ):
-            r = subprocess.run(
-                [TMUX_CMD, *args],
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=5,
-            )
-            if r.returncode != 0:
+        for args, stdin in typing:
+            if not _tmux_ok(args, stdin):
                 return False
-        return True
+        sleep(ENTER_DELAY)
+        return _tmux_ok(["send-keys", "-t", session_name, "Enter"])
     except Exception:
         return False
+
+
+def _tmux_ok(args: list[str], stdin: str | None = None) -> bool:
+    r = subprocess.run(
+        [TMUX_CMD, *args],
+        input=stdin,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=5,
+    )
+    return r.returncode == 0
 
 
 def send_key(session_name: str, key: str = "Enter") -> bool:

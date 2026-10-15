@@ -178,22 +178,13 @@ def _deliver_and_confirm(
     input box and never submitted changes the pane, so spawn reported a worker whose
     brief was sitting there unsent and whose agent never ran. Success now means
     positive evidence of a turn (see :func:`_started`). Failing that, the pending
-    brief is nudged with an Enter before the whole text is retyped, because the
-    manual recovery for this is a single keystroke, not a second copy of the brief.
+    brief is nudged with Enter, never retyped: a brief sitting unsent in the box
+    would just get a second copy appended, and the manual recovery is one keystroke.
     """
-    for _ in range(MAX_SEND_ATTEMPTS):
-        send(ref, text)
-        if _confirm_started(
-            ref,
-            ready_snapshot,
-            capture=capture,
-            sleep=sleep,
-            clock=clock,
-            confirm_timeout=confirm_timeout,
-            poll=poll,
-        ):
-            return DeliveryResult(True, "")
-        press(ref, "Enter")
+    send(ref, text)
+    for attempt in range(MAX_SEND_ATTEMPTS + 1):
+        if attempt:
+            press(ref, "Enter")
         if _confirm_started(
             ref,
             ready_snapshot,
@@ -206,7 +197,7 @@ def _deliver_and_confirm(
             return DeliveryResult(True, "")
     return DeliveryResult(
         False,
-        f"worker never started on the brief after {MAX_SEND_ATTEMPTS} attempts "
+        f"worker never started on the brief after {MAX_SEND_ATTEMPTS} Enter nudges "
         "(context still 0k and the pane never moved — the brief may be sitting "
         "unsubmitted in its input box)",
     )
@@ -236,15 +227,52 @@ def _confirm_started(
 def _started(content: str, ready_snapshot: str, prev: str | None) -> bool:
     """Whether the pane shows an agent that took the brief, rather than one holding it.
 
-    Any of three positive signals settles it: the context readout moved off zero, the
-    pane is animating (a working agent's spinner and timer never hold still), or the
-    input box is empty again, which only happens once the text in it was submitted.
+    The context readout moving off zero settles it. Otherwise the input box decides:
+    empty again only once its text was submitted, and still holding text means the
+    brief is sitting there no matter how much the rest of the pane redraws (a status
+    line ticking over an unsent brief is how a swallowed Enter passed as started).
+    Only a pane with no box to read falls back to whether it is animating.
     """
     used = context_used_k(content)
     if used is not None and used > 0:
         return True
     if content == ready_snapshot:
         return False
-    if prev is not None and content != prev:
-        return True
-    return _input_box_text(content) == ""
+    box = _input_box_text(content)
+    if box is not None:
+        return box == ""
+    return prev is not None and content != prev
+
+
+def submit_prompt(
+    ref: str,
+    text: str,
+    *,
+    capture: Callable[[str], str] = capture_pane_text,
+    send: Callable[[str, str], bool] = send_text,
+    press: Callable[[str, str], bool] = send_key,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    confirm_timeout: float = 3.0,
+    poll: float = 0.25,
+) -> bool | None:
+    """Type a prompt into a running session and make sure it was submitted.
+
+    True once the agent's input box is empty again, False if the text is still
+    sitting there after the Enter nudges (or tmux refused it), and None when the
+    pane is not an agent TUI whose box can be read, so there is nothing to check.
+    """
+    is_agent = _is_agent_tui(capture(ref) or "")
+    if not send(ref, text):
+        return False
+    if not is_agent:
+        return None
+    for attempt in range(MAX_SEND_ATTEMPTS + 1):
+        if attempt:
+            press(ref, "Enter")
+        deadline = clock() + confirm_timeout
+        while clock() < deadline:
+            sleep(poll)
+            if not _input_box_text(capture(ref) or ""):
+                return True
+    return False

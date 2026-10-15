@@ -92,11 +92,20 @@ def test_read_transcript_full_restores_tool_result_body(client, monkeypatch):
 
 def test_prompt_sends(client, monkeypatch):
     sent = {}
-    monkeypatch.setattr(agent, "send_text", lambda n, t: sent.update({n: t}) or True)
+    monkeypatch.setattr(agent, "submit_prompt", lambda n, t: sent.update({n: t}) or True)
     r = client.post("/api/agent/sessions/s1/prompt", json={"text": "go"}).json()
     assert r["sent"] == "go"
+    assert r["submitted"] is True
     # Typed into the session's agent window, not whichever window it has selected.
     assert sent["s1:{start}"] == "go"
+
+
+def test_prompt_reports_text_left_unsubmitted(client, monkeypatch):
+    # Enter swallowed and every nudge failed: the caller must hear it, not get "sent".
+    monkeypatch.setattr(agent, "submit_prompt", lambda _n, _t: False)
+    r = client.post("/api/agent/sessions/s1/prompt", json={"text": "go"})
+    assert r.status_code == 200
+    assert r.json()["submitted"] is False
 
 
 def test_a_prompt_from_bill_puts_the_session_under_his_watch(client, monkeypatch, tmp_path):
@@ -106,7 +115,7 @@ def test_a_prompt_from_bill_puts_the_session_under_his_watch(client, monkeypatch
 
     monkeypatch.setattr(bill_watch, "WATCH_PATH", tmp_path / "bill_watch.json")
     monkeypatch.setattr(babysit, "BABYSITS_PATH", tmp_path / "babysits.json")
-    monkeypatch.setattr(agent, "send_text", lambda n, t: True)  # noqa: ARG005
+    monkeypatch.setattr(agent, "submit_prompt", lambda n, t: True)  # noqa: ARG005
     client.post("/api/agent/sessions/s1/prompt", json={"text": "go", "as_session": "bill"})
     assert bill_watch.watched() == {"s1"}
 
@@ -117,7 +126,7 @@ def test_a_prompt_from_anyone_else_watches_nothing(client, monkeypatch, tmp_path
 
     monkeypatch.setattr(bill_watch, "WATCH_PATH", tmp_path / "bill_watch.json")
     monkeypatch.setattr(babysit, "BABYSITS_PATH", tmp_path / "babysits.json")
-    monkeypatch.setattr(agent, "send_text", lambda n, t: True)  # noqa: ARG005
+    monkeypatch.setattr(agent, "submit_prompt", lambda n, t: True)  # noqa: ARG005
     client.post("/api/agent/sessions/s1/prompt", json={"text": "go", "as_session": "port"})
     client.post("/api/agent/sessions/s1/prompt", json={"text": "go"})
     assert bill_watch.watched() == set()

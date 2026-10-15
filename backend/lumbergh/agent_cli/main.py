@@ -479,7 +479,23 @@ def _cmd_prompt(session, positional, flags) -> int:
     if resp.status_code == 404:
         return _session_404(resp)
     d = resp.json()
-    _emit(render_object([("session", session), ("sent", d["sent"]), ("state", d["state"])]))
+    submitted = d.get("submitted")
+    _emit(
+        render_object(
+            [
+                ("session", session),
+                ("sent", d["sent"]),
+                ("submitted", "unknown" if submitted is None else str(submitted).lower()),
+                ("state", d["state"]),
+            ]
+        )
+    )
+    if submitted is False:
+        return _err(
+            "the prompt is still sitting unsent in the input box",
+            f'lb prompt --session {session} "" sends Enter alone',
+            1,
+        )
     return 0
 
 

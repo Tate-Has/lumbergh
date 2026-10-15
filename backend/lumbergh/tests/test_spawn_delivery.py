@@ -166,8 +166,66 @@ def test_retries_then_fails_when_worker_never_accepts_the_brief():
     fake = Fake([READY, READY])
     result = fake.run(confirm_timeout=1.0, poll=0.5)
     assert result.delivered is False
-    assert len(fake.sent) == 3  # MAX_SEND_ATTEMPTS
-    assert fake.keys  # nudged with Enter between attempts
+    assert fake.keys == ["Enter"] * 3  # MAX_SEND_ATTEMPTS nudges
+
+
+def test_a_brief_still_in_the_box_is_nudged_never_retyped():
+    # Retyping a brief that is sitting unsent appends a second copy to the same box.
+    fake = Fake([READY, READY, PENDING])
+    fake.run(confirm_timeout=1.0, poll=0.5)
+    assert fake.sent == ["BRIEF"]
+
+
+def test_a_pane_that_moves_while_the_brief_sits_unsent_is_not_started():
+    # The swallowed-Enter case: the brief is in the box, and the status line keeps
+    # redrawing. A changing pane is not a working agent when its box still holds text.
+    ticking = [PENDING.replace("auto mode on", f"auto mode on {i}") for i in range(30)]
+    fake = Fake([READY, READY, *ticking], on_enter=WORKING)
+    result = fake.run(confirm_timeout=2.0, poll=0.5)
+    assert result.delivered is True
+    assert fake.keys == ["Enter"]  # only the nudge got it going
+
+
+def test_submit_prompt_nudges_a_prompt_left_in_the_box():
+    from lumbergh.spawn_delivery import submit_prompt
+
+    ready = _live_pane("12k (1%)")
+    fake = Fake([ready, _live_pane("12k (1%)", typed="go")], on_enter=[ready])
+    assert submit_prompt("s:{start}", "go", **_io(fake)) is True
+    assert fake.sent == ["go"]
+    assert fake.keys == ["Enter"]
+
+
+def test_submit_prompt_reports_a_prompt_that_never_submits():
+    from lumbergh.spawn_delivery import submit_prompt
+
+    ready = _live_pane("12k (1%)")
+    fake = Fake([ready, _live_pane("12k (1%)", typed="go")])
+    assert submit_prompt("s:{start}", "go", **_io(fake)) is False
+    assert fake.sent == ["go"]
+    assert fake.keys == ["Enter"] * 3
+
+
+def test_submit_prompt_leaves_a_pane_that_is_not_an_agent_alone():
+    # A shell or anything else without an agent input box: no nudges, can't tell.
+    from lumbergh.spawn_delivery import submit_prompt
+
+    fake = Fake([SHELL])
+    assert submit_prompt("s:{start}", "ls", **_io(fake)) is None
+    assert fake.sent == ["ls"]
+    assert fake.keys == []
+
+
+def _io(fake):
+    return {
+        "capture": fake.capture,
+        "send": fake.send,
+        "press": fake.press,
+        "sleep": fake.sleep,
+        "clock": fake.clock,
+        "confirm_timeout": 1.0,
+        "poll": 0.5,
+    }
 
 
 def test_does_not_deliver_while_parked_on_a_non_trust_blocking_dialog():
