@@ -14,6 +14,8 @@ from lumbergh import bill as bill_bundle
 from lumbergh.db_utils import get_settings_db
 from lumbergh.git_identity import DEFAULT_LOOKBACK, DEFAULT_MAX_AGE_DAYS, MAX_LOOKBACK
 from lumbergh.providers import DEFAULT_PROVIDER, PROVIDERS
+from lumbergh.session_webhook import valid_url as _valid_webhook_url
+from lumbergh.session_webhook import webhook_key
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
@@ -140,6 +142,7 @@ class SettingsUpdate(BaseModel):
     showSessionDots: bool | None = None  # noqa: N815 - API field name
     scratchMaxAgeDays: int | None = None  # noqa: N815 - API field name
     questionDetectionEnabled: bool | None = None  # noqa: N815 - API field name
+    webhookUrl: str | None = None  # noqa: N815 - API field name
     ctrlVPastes: bool | None = None  # noqa: N815 - API field name
     bill: BillSettings | None = None
 
@@ -226,6 +229,8 @@ async def read_settings():
         "agentProviders": PROVIDERS,
         "passwordSet": bool(env_pw or config_pw),
         "passwordSource": password_source,
+        # The webhook key lives in env / a chmod-600 file, never in settings.
+        "webhookKeySet": webhook_key() is not None,
     }
 
 
@@ -291,6 +296,7 @@ _OPTIONAL_FIELDS = (
     "showSessionDots",
     "questionDetectionEnabled",
     "ctrlVPastes",
+    "webhookUrl",
 )
 
 
@@ -300,6 +306,13 @@ def _copy_optional_fields(updates: SettingsUpdate, update_data: dict[str, object
         val = getattr(updates, field)
         if val is not None:
             update_data[field] = val.strip() if isinstance(val, str) else val
+
+
+def _check_webhook_url(update_data: dict[str, object]) -> None:
+    """An empty webhookUrl turns the webhook off; anything else must be http(s)."""
+    url = update_data.get("webhookUrl")
+    if url and not _valid_webhook_url(str(url)):
+        raise HTTPException(status_code=400, detail="webhookUrl must be an http(s) URL")
 
 
 def _validate_updates(updates: SettingsUpdate) -> dict[str, object]:
@@ -340,6 +353,8 @@ def _validate_updates(updates: SettingsUpdate) -> dict[str, object]:
         update_data["tabVisibility"] = tv
 
     _copy_optional_fields(updates, update_data)
+
+    _check_webhook_url(update_data)
 
     if updates.ai is not None:
         update_data["ai"] = _serialize_ai_update(updates.ai)
