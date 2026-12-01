@@ -9,6 +9,8 @@ import lumbergh.idle_monitor as im
 from lumbergh import session_webhook as wh
 from lumbergh.idle_detector import SessionState
 
+_REAL_FIRST_SIGHTING = im.IdleMonitor.WEBHOOK_FIRST_SIGHTING_SECONDS
+
 
 class Rig:
     def __init__(self, monkeypatch, *, text="", configured=True, question_enabled=False):
@@ -52,7 +54,7 @@ class Rig:
         self.state = state
         await self.monitor._check_session(name)
         if self.monitor._webhook_tasks:
-            await asyncio.gather(*list(self.monitor._webhook_tasks))
+            await asyncio.wait(list(self.monitor._webhook_tasks), timeout=0.2)
 
 
 @pytest.fixture(autouse=True)
@@ -60,6 +62,8 @@ def _fast(monkeypatch):
     # Default: treat every WORKING period as long enough to be real work.
     monkeypatch.setattr(im.IdleMonitor, "WEBHOOK_FIRST_SIGHTING_SECONDS", 0)
     monkeypatch.setattr(im.IdleMonitor, "WEBHOOK_QUESTION_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(im.IdleMonitor, "WEBHOOK_RECHECK_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(im.IdleMonitor, "WEBHOOK_REARM_WORKING_SECONDS", 0)
 
 
 async def test_idle_sends_once(monkeypatch):
@@ -118,11 +122,33 @@ async def test_error_then_idle_sends(monkeypatch):
     assert len(r.sent) == 1
 
 
-async def test_settling_suppresses(monkeypatch):
+async def test_settling_defers_then_sends_once_if_still_idle(monkeypatch):
     r = Rig(monkeypatch)
-    monkeypatch.setattr(r.monitor, "_settling_after_reshape", lambda _n: True)
+    settling = {"on": True}
+    monkeypatch.setattr(r.monitor, "_settling_after_reshape", lambda _n: settling["on"])
     await r.step(SessionState.WORKING)
     await r.step(SessionState.IDLE)
+    await asyncio.sleep(0.05)
+    assert r.sent == []  # still settling: nothing sent
+    settling["on"] = False
+    await asyncio.sleep(0.05)
+    await asyncio.gather(*list(r.monitor._webhook_tasks))
+    assert len(r.sent) == 1
+    await r.step(SessionState.IDLE)
+    assert len(r.sent) == 1
+
+
+async def test_settling_then_working_sends_nothing(monkeypatch):
+    r = Rig(monkeypatch)
+    settling = {"on": True}
+    monkeypatch.setattr(r.monitor, "_settling_after_reshape", lambda _n: settling["on"])
+    await r.step(SessionState.WORKING)
+    await r.step(SessionState.IDLE)
+    await r.step(SessionState.WORKING)
+    settling["on"] = False
+    await asyncio.sleep(0.05)
+    if r.monitor._webhook_tasks:
+        await asyncio.gather(*list(r.monitor._webhook_tasks))
     assert r.sent == []
 
 
@@ -134,7 +160,9 @@ async def test_off_when_unset_no_send(monkeypatch):
 
 
 async def test_first_sighting_then_idle_is_not_a_stop(monkeypatch):
-    monkeypatch.setattr(im.IdleMonitor, "WEBHOOK_FIRST_SIGHTING_SECONDS", 15)
+    # Undo the autouse override: exercise the real default guard.
+    monkeypatch.setattr(im.IdleMonitor, "WEBHOOK_FIRST_SIGHTING_SECONDS", _REAL_FIRST_SIGHTING)
+    assert _REAL_FIRST_SIGHTING > 0
     r = Rig(monkeypatch)
     await r.step(SessionState.WORKING)  # UNKNOWN -> WORKING: first-sighting bias
     await r.step(SessionState.IDLE)
@@ -187,3 +215,50 @@ async def test_left_idle_before_verdict_drops_send(monkeypatch):
     await r.monitor._check_session("s")
     await r.step(SessionState.WORKING)
     assert r.sent == []
+
+
+async def test_working_blip_does_not_rearm(monkeypatch):
+    monkeypatch.setattr(im.IdleMonitor, "WEBHOOK_REARM_WORKING_SECONDS", 15)
+    r = Rig(monkeypatch)
+    await r.step(SessionState.WORKING)
+    r.monitor._state_since["s"] -= 100
+    await r.step(SessionState.IDLE)
+    await r.step(SessionState.WORKING)  # blip: less than 15s of work
+    await r.step(SessionState.IDLE)
+    assert len(r.sent) == 1
+
+
+async def test_sustained_work_rearms(monkeypatch):
+    monkeypatch.setattr(im.IdleMonitor, "WEBHOOK_REARM_WORKING_SECONDS", 15)
+    r = Rig(monkeypatch)
+    await r.step(SessionState.WORKING)
+    r.monitor._state_since["s"] -= 100
+    await r.step(SessionState.IDLE)
+    await r.step(SessionState.WORKING)
+    r.monitor._state_since["s"] -= 100
+    await r.step(SessionState.IDLE)
+    assert len(r.sent) == 2
+
+
+async def test_stale_task_cannot_send_after_session_recreated(monkeypatch):
+    r = Rig(monkeypatch, question_enabled=True)
+    await r.step(SessionState.WORKING)
+    r.state = SessionState.IDLE
+    await r.monitor._check_session("s")
+    r.monitor._forget_target("s")  # session deleted and re-created
+    r.monitor._states["s"] = SessionState.IDLE
+    r.monitor._question_checked.add("s")
+    await asyncio.gather(*list(r.monitor._webhook_tasks))
+    assert r.sent == []
+
+
+async def test_stop_cancels_webhook_tasks(monkeypatch):
+    r = Rig(monkeypatch, question_enabled=True)
+    await r.step(SessionState.WORKING)
+    r.state = SessionState.IDLE
+    await r.monitor._check_session("s")
+    tasks = list(r.monitor._webhook_tasks)
+    assert tasks
+    r.monitor.stop()
+    await asyncio.sleep(0.01)
+    assert all(t.done() for t in tasks)

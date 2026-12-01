@@ -214,3 +214,180 @@ async def test_get_settings_reports_key_flag_never_key(monkeypatch):
     body = await s.read_settings()
     assert body["webhookKeySet"] is True
     assert SECRET not in repr(body)
+
+
+# ---- review fixes -----------------------------------------------------------
+
+
+def test_prompt_echo_line_is_not_a_marker():
+    assert wh.classify("> DELIVERED: fake", waiting=False)[0] == "idle"
+    assert wh.classify("  > please say FAILED: x", waiting=False)[0] == "idle"
+
+
+@pytest.mark.parametrize(
+    ("url", "allowed"),
+    [
+        ("https://bot.example.com/h", True),
+        ("http://bot.example.com/h", False),
+        ("http://localhost:9/h", True),
+        ("http://127.0.0.1:9/h", True),
+        ("http://[::1]:9/h", True),
+        ("http://192.168.1.5/h", True),
+        ("http://10.0.0.2/h", True),
+        ("http://169.254.1.1/h", True),
+        ("http://8.8.8.8/h", False),
+        ("http://evil.example/h", False),
+    ],
+)
+def test_key_only_to_safe_destinations(url, allowed):
+    assert wh.key_allowed(url) is allowed
+
+
+async def test_key_withheld_on_plain_http_public_host(monkeypatch, caplog):
+    seen = []
+
+    def handler(req):
+        seen.append(req)
+        return httpx.Response(200)
+
+    monkeypatch.setattr(wh, "_client", _client(handler))
+    monkeypatch.setattr(wh, "_withheld_warned", set())
+    with caplog.at_level(logging.DEBUG):
+        await wh.send(wh.Config("http://evil.example/h?t=querysecret", SECRET), {})
+        await wh.send(wh.Config("http://evil.example/h?t=querysecret", SECRET), {})
+    assert all("authorization" not in r.headers for r in seen)
+    withheld = [r for r in caplog.records if "withheld" in r.getMessage()]
+    assert len(withheld) == 1  # one-time
+    assert SECRET not in caplog.text and "querysecret" not in caplog.text
+    assert "evil.example" in caplog.text
+
+
+async def test_key_sent_on_https(monkeypatch):
+    seen = []
+
+    def handler(req):
+        seen.append(req)
+        return httpx.Response(200)
+
+    monkeypatch.setattr(wh, "_client", _client(handler))
+    await wh.send(wh.Config("https://ok.example/h", SECRET), {})
+    assert seen[0].headers["authorization"] == f"Bearer {SECRET}"
+
+
+async def test_no_retry_on_4xx_or_3xx(monkeypatch):
+    for status in (400, 404, 302):
+        calls = []
+
+        def handler(req, calls=calls, status=status):
+            calls.append(1)
+            return httpx.Response(status, headers={"location": "https://other.example/"})
+
+        monkeypatch.setattr(wh, "_client", _client(handler))
+        assert await wh.send(wh.Config(URL, SECRET), {}) is False
+        assert len(calls) == 1, status
+
+
+async def test_redirect_not_followed_and_key_not_forwarded(monkeypatch):
+    seen = []
+
+    def handler(req):
+        seen.append(req)
+        if req.url.host == "ok.example":
+            return httpx.Response(302, headers={"location": "https://other.example/x"})
+        return httpx.Response(200)
+
+    # The real factory with only the transport swapped in, so the real
+    # follow_redirects setting is what is exercised.
+    real_client = httpx.AsyncClient
+
+    def factory():
+        return real_client(transport=httpx.MockTransport(handler), **wh._client_kwargs())
+
+    monkeypatch.setattr(wh, "_client", factory)
+    await wh.send(wh.Config("https://ok.example/h", SECRET), {})
+    assert [r.url.host for r in seen] == ["ok.example"]
+    assert wh._client_kwargs()["follow_redirects"] is False
+
+
+def test_backup_strips_webhook_url():
+    from lumbergh import backup
+
+    assert "webhookUrl" in backup._ALWAYS_STRIP
+
+
+def _turn_events(*pairs):
+    from lumbergh.activity.events import ConversationEvent
+
+    return [ConversationEvent(type=t, id=f"e{i}", text=x) for i, (t, x) in enumerate(pairs)]
+
+
+def test_last_turn_text_ignores_stale_marker(monkeypatch):
+    events = _turn_events(
+        ("agent_message", "DELIVERED: old work"),
+        ("user_message", "now do something else"),
+        ("agent_message", "Which approach?"),
+    )
+
+    class A:
+        path = None
+
+        def read_new(self):
+            return events
+
+    monkeypatch.setattr("lumbergh.activity.resolve.resolve_adapter", lambda *_a: A())
+    text = wh._last_turn_text("s", {"workdir": "/x"})
+    assert "DELIVERED" not in text and "Which approach" in text
+
+
+def test_pane_fallback_uses_only_tail_lines(monkeypatch):
+    pane = "DELIVERED: ancient\n" + "\n".join(f"line {i}" for i in range(30))
+    monkeypatch.setattr("lumbergh.activity.resolve.resolve_adapter", lambda *_a: None)
+    monkeypatch.setattr("lumbergh.tmux_pty.capture_pane_text", lambda _r: pane)
+    monkeypatch.setattr("lumbergh.idle_monitor.tmux_ref", lambda n: n)
+    text = wh._last_turn_text("s", {})
+    assert "DELIVERED" not in text and "line 29" in text
+
+
+def test_transcript_read_is_tail_only(tmp_path):
+    from lumbergh.activity.claude_code import ClaudeCodeAdapter
+
+    f = tmp_path / "t.jsonl"
+    line = '{"type":"user","message":{"role":"user","content":"x"}}\n'
+    f.write_text(line * 100)
+    adapter = ClaudeCodeAdapter(f)
+    wh._seek_tail(adapter, max_bytes=len(line) * 10 + 5)
+    assert adapter._offset > 0
+    events = adapter.read_new()
+    assert 0 < len(events) <= 10
+
+
+def test_settings_public_view_hides_webhook_url():
+    from lumbergh.routers import settings as s
+
+    out = s.public_settings({"webhookUrl": "https://bot.example.com/hook?token=querysecret"})
+    assert "webhookUrl" not in out
+    assert out["webhookUrlSet"] is True and out["webhookHost"] == "bot.example.com"
+    assert "querysecret" not in repr(out)
+    assert s.public_settings({})["webhookUrlSet"] is False
+
+
+async def test_get_and_patch_responses_hide_webhook_url(monkeypatch):
+    from lumbergh.routers import settings as s
+
+    secret_url = "https://bot.example.com/hook?token=querysecret"
+    store = {"webhookUrl": secret_url}
+    table = type(
+        "T",
+        (),
+        {
+            "all": lambda self: [store],
+            "truncate": lambda self: None,
+            "insert": lambda self, doc: store.update(doc),
+        },
+    )()
+    monkeypatch.setattr(s, "settings_table", table)
+    monkeypatch.setattr(s, "get_settings", lambda: dict(store))
+    got = await s.read_settings()
+    assert "querysecret" not in repr(got) and got["webhookUrlSet"] is True
+    patched = await s.update_settings(s.SettingsUpdate(webhookUrl=secret_url))
+    assert "querysecret" not in repr(patched) and patched["webhookHost"] == "bot.example.com"

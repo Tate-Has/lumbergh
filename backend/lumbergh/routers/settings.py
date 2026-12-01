@@ -6,6 +6,7 @@ Stores settings in ~/.config/lumbergh/settings.json
 import os
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
@@ -207,6 +208,16 @@ def _is_ai_configured(settings: dict) -> bool:
     return bool(config.get("apiKey"))
 
 
+def public_settings(settings: dict) -> dict:
+    """``settings`` safe to return to a client: the webhook URL (it may embed a token)
+    is replaced by whether it is set and its host."""
+    out = {k: v for k, v in settings.items() if k != "webhookUrl"}
+    url = str(settings.get("webhookUrl") or "")
+    out["webhookUrlSet"] = bool(url)
+    out["webhookHost"] = (urlsplit(url).hostname or "") if url else ""
+    return out
+
+
 @router.get("")
 async def read_settings():
     """Get all settings."""
@@ -219,9 +230,13 @@ async def read_settings():
     password_source = "env" if env_pw else ("config" if config_pw else None)
 
     # Strip secrets from response
-    response = {
-        k: v for k, v in settings.items() if k not in ("password", "cloudToken", "backupPassphrase")
-    }
+    response = public_settings(
+        {
+            k: v
+            for k, v in settings.items()
+            if k not in ("password", "cloudToken", "backupPassphrase")
+        }
+    )
     return {
         **response,
         "isFirstRun": is_first_run,
@@ -415,4 +430,4 @@ async def update_settings(updates: SettingsUpdate):
     settings_table.truncate()
     settings_table.insert(merged)
 
-    return get_settings()
+    return public_settings(get_settings())

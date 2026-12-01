@@ -15,11 +15,22 @@ off unless a URL is configured.
    `GET /api/settings` only reports `webhookKeySet: true|false`. With a key, requests
    carry `Authorization: Bearer <key>`; without one the header is omitted.
 
+   **The key is only sent to https URLs, or to `localhost` / loopback / private /
+   link-local literal IPs.** The settings API is unauthenticated when no password is set,
+   so otherwise anyone who could reach it could repoint the URL at their own host and
+   read the key. For a plain-http public host the POST goes out without the header and a
+   one-time warning (host only) says the key was withheld. Redirects are never followed.
+
+The URL itself may embed a token, so neither `GET` nor `PATCH /api/settings` returns it:
+you get `webhookUrlSet` (bool) and `webhookHost` instead. It is also excluded from backups.
+
 ## When it fires
 
-Once per stop, on the transition into IDLE or BLOCKED. It re-arms when the session goes
-back to WORKING. Not sent for ERROR, for the post-resize repaint that looks like an idle,
-or for sessions that were already idle when the backend started.
+Once per stop, on the transition into IDLE or BLOCKED. A stop re-arms only after the
+session has been WORKING continuously for 15s, so a brief flicker between two idles does
+not send twice. Not sent for ERROR or for sessions that were already idle when the backend
+started. An idle that begins during the post-resize settling window is re-checked once
+settling ends and sent then if the session is still stopped.
 
 A plain idle stop waits (up to 60s) for the question detector's verdict when
 `questionDetectionEnabled` is on, so "waiting" can be reported. The reason is fixed at
@@ -49,4 +60,9 @@ send time; later changes do not trigger a second POST.
 3. `waiting`: BLOCKED (permission prompt) or the question detector says Claude asked something
 4. `idle`: none of the above
 
-Delivery has a 5s timeout and one retry. Failures log a warning naming only the host.
+Lines starting with `>` (the user's echoed prompt) never count. When no transcript is
+found, only the last 15 non-empty pane lines are considered, and only the last ~2 MB of a
+transcript is read.
+
+Delivery has a 5s timeout and one retry, for network errors, timeouts and 5xx only (not
+3xx/4xx). Failures log a warning naming only the host.
