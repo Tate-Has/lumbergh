@@ -18,8 +18,9 @@ class Rig:
         self.sent = []
         self.text = text
         m = monkeypatch
-        cfg = wh.Config("https://x.example/h", None)
-        m.setattr(wh, "load_config", lambda: cfg if configured else None)
+        cfg = wh.Config("https://x.example/h", None, "default")
+        m.setattr(wh, "load_routes", lambda: [{"name": "default"}] if configured else [])
+        m.setattr(wh, "select_config", lambda _routes, _path: cfg)
 
         async def prepare(_name):
             return wh.Prepared(self.text, {"repo_path": "/r", "branch": "b"})

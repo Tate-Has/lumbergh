@@ -31,7 +31,10 @@ for _noisy in ("httpx", "httpcore"):
     logging.getLogger(_noisy).setLevel(logging.WARNING)
 
 KEY_ENV = "LUMBERGH_WEBHOOK_KEY"
-KEY_FILE = CONFIG_DIR / "webhook_key"
+KEY_FILE = CONFIG_DIR / "webhook_key"  # legacy single key, still serves "default"
+KEY_DIR = CONFIG_DIR / "webhook_keys"  # one file per route name
+DEFAULT_ROUTE = "default"
+_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 TIMEOUT_SECONDS = 5.0
 RETRY_DELAY_SECONDS = 1.0
 MAX_ATTEMPTS = 2  # one try + one retry
@@ -53,6 +56,7 @@ _TAIL_EVENTS = 40
 class Config:
     url: str
     key: str | None
+    route: str | None = None
 
 
 @dataclass(frozen=True)
@@ -69,14 +73,12 @@ def valid_url(url: str) -> bool:
     return parts.scheme in ("http", "https") and bool(parts.hostname)
 
 
-def _configured_url() -> str:
-    from lumbergh.routers.settings import get_settings
-
-    return str(get_settings().get("webhookUrl") or "").strip()
+def env_var_for(name: str) -> str:
+    return f"{KEY_ENV}_" + re.sub(r"[^A-Za-z0-9]", "_", name).upper()
 
 
 def webhook_key() -> str | None:
-    """Env var wins over the key file; ``None`` when neither is set."""
+    """The legacy single key: env var wins over the key file; ``None`` when neither is set."""
     env = os.environ.get(KEY_ENV, "").strip()
     if env:
         return env
@@ -87,12 +89,148 @@ def webhook_key() -> str | None:
     return file_key or None
 
 
-def load_config() -> Config | None:
-    """The webhook settings, or ``None`` when the feature is off (blocking: reads settings)."""
-    url = _configured_url()
-    if not url or not valid_url(url):
+def route_key(name: str) -> str | None:
+    """A route's bearer key: its env var, else its key file, else (``default`` only) the legacy key.
+
+    The route name is validated before it is allowed near the filesystem, so the key-file
+    lookup cannot be steered out of ``webhook_keys/``.
+    """
+    if not _NAME_RE.match(name or ""):
         return None
-    return Config(url, webhook_key())
+    env = os.environ.get(env_var_for(name), "").strip()
+    if env:
+        return env
+    try:
+        file_key = (Path(KEY_DIR) / name).read_text().strip()
+    except OSError:
+        file_key = ""
+    if file_key:
+        return file_key
+    return webhook_key() if name == DEFAULT_ROUTE else None
+
+
+def _norm_path(path: str) -> str:
+    """Slash-normalised path with no duplicate or trailing slashes (``""`` for root/empty)."""
+    return "/".join(p for p in str(path or "").strip().replace("\\", "/").split("/") if p)
+
+
+def _segments(path: str) -> tuple[str, ...]:
+    return tuple(p for p in _norm_path(path).split("/") if p)
+
+
+def match_route(routes: list[dict], repo_path: str | None) -> dict | None:
+    """The route whose ``match`` is the longest path-segment prefix of ``repo_path``.
+
+    ``/a/camp`` matches ``/a/camp/x`` but not ``/a/campaign``. A route named ``default``
+    with no ``match`` catches whatever nothing else does. ``None`` when nothing applies.
+    """
+    if not repo_path:
+        return None
+    target = _segments(repo_path)
+    best: dict | None = None
+    best_len = 0
+    fallback: dict | None = None
+    for route in routes:
+        prefix = _segments(route.get("match") or "")
+        if not prefix:
+            if route.get("name") == DEFAULT_ROUTE:
+                fallback = route
+            continue
+        if target[: len(prefix)] == prefix and len(prefix) > best_len:
+            best, best_len = route, len(prefix)
+    return best or fallback
+
+
+def load_routes() -> list[dict]:
+    """Configured routes that have a usable URL (blocking: reads settings)."""
+    from lumbergh.routers.settings import get_settings
+
+    routes = get_settings().get("webhookRoutes") or []
+    return [
+        r
+        for r in routes
+        if isinstance(r, dict) and valid_url(str(r.get("url") or "")) and r.get("name")
+    ]
+
+
+def select_config(routes: list[dict], repo_path: str | None) -> Config | None:
+    """Pick the route for ``repo_path`` and look up its key; ``None`` (and no key read) if none."""
+    route = match_route(routes, repo_path)
+    if route is None:
+        return None
+    return Config(str(route["url"]), route_key(str(route["name"])), str(route["name"]))
+
+
+def migrate_legacy(settings: dict) -> dict:
+    """Fold a stored single ``webhookUrl`` into ``webhookRoutes`` as the ``default`` route.
+
+    Pure and idempotent: it never overwrites existing routes, and a second pass finds
+    nothing left to fold. The legacy key (env/file) keeps serving ``default``.
+    """
+    if "webhookUrl" not in settings:
+        return settings
+    out = dict(settings)
+    legacy = str(out.pop("webhookUrl") or "").strip()
+    routes = list(out.get("webhookRoutes") or [])
+    if legacy and not routes:
+        routes = [{"name": DEFAULT_ROUTE, "match": "", "url": legacy}]
+    out["webhookRoutes"] = routes
+    return out
+
+
+def resolve_route_updates(incoming: list[dict], stored: list[dict]) -> list[dict]:
+    """Validate a submitted route list into storable routes. Raises ``ValueError``.
+
+    The submitted list replaces the stored one. A blank or omitted ``url`` on a route
+    whose name already exists keeps the stored URL, so a client can edit ``match``
+    without ever being handed the secret-bearing URL back.
+    """
+    kept = {r.get("name"): r.get("url") for r in stored}
+    out: list[dict] = []
+    seen: set[str] = set()
+    for raw in incoming:
+        name = str(raw.get("name") or "").strip()
+        if not _NAME_RE.match(name):
+            raise ValueError("route name must be 1-64 characters of letters, digits, _ or -")
+        ident = env_var_for(name)
+        if ident in seen:
+            raise ValueError(f"duplicate route name: {name}")
+        seen.add(ident)
+        match = _norm_path(raw.get("match") or "")
+        if match:
+            match = "/" + match
+        if name == DEFAULT_ROUTE and match:
+            raise ValueError("the default route takes no match")
+        if name != DEFAULT_ROUTE and not match:
+            raise ValueError(f"route {name} needs a match path")
+        url = str(raw.get("url") or "").strip() or str(kept.get(name) or "")
+        if not url:
+            raise ValueError(f"route {name} needs a url")
+        if not valid_url(url):
+            raise ValueError(f"route {name}: url must be http(s)")
+        out.append({"name": name, "match": match, "url": url})
+    return out
+
+
+def public_routes(routes: list[dict]) -> list[dict]:
+    """Routes as safe to show: never the URL (it may carry a token) or any key."""
+    shown = []
+    for r in routes:
+        url = str(r.get("url") or "")
+        try:
+            host = urlsplit(url).hostname or "" if url else ""
+        except ValueError:
+            host = ""
+        shown.append(
+            {
+                "name": r.get("name"),
+                "match": r.get("match") or "",
+                "urlSet": bool(url),
+                "host": host,
+                "keySet": route_key(str(r.get("name") or "")) is not None,
+            }
+        )
+    return shown
 
 
 def _clean(line: str) -> str | None:
@@ -116,9 +254,16 @@ def classify(text: str, waiting: bool) -> tuple[str, str | None]:
     return "idle", None
 
 
-def build_payload(session: str, reason: str, result_line: str | None, context: dict) -> dict:
+def build_payload(
+    session: str,
+    reason: str,
+    result_line: str | None,
+    context: dict,
+    route: str | None = None,
+) -> dict:
     payload: dict = {
         "event": "session.stopped",
+        "route": route,
         "session": session,
         "repo_path": context.get("repo_path"),
         "branch": context.get("branch"),
@@ -186,10 +331,15 @@ async def send(config: Config, payload: dict) -> bool:
             headers["Authorization"] = f"Bearer {config.key}"
         else:
             target = _safe_target(config.url)
-            if target not in _withheld_warned:
-                _withheld_warned.add(target)
+            # Per (route, host): two routes aimed at one host are two misconfigurations.
+            seen_key = f"{config.route}|{target}"
+            if seen_key not in _withheld_warned:
+                _withheld_warned.add(seen_key)
                 logger.warning(
-                    "Webhook key withheld: %s is neither https nor a local/private address", target
+                    "Webhook key withheld for route %s: %s is neither https nor a local/private"
+                    " address",
+                    config.route or "?",
+                    target,
                 )
     failure = "unknown"
     for attempt in range(MAX_ATTEMPTS):

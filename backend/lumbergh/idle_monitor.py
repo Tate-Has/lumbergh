@@ -781,10 +781,15 @@ class IdleMonitor:
         """
         try:
             loop = asyncio.get_event_loop()
-            config = await loop.run_in_executor(None, session_webhook.load_config)
-            if config is None:
-                return
+            routes = await loop.run_in_executor(None, session_webhook.load_routes)
+            if not routes:
+                return  # webhook off: no transcript read, no key lookup, no network
             prepared = await session_webhook.prepare(session_name)
+            config = await loop.run_in_executor(
+                None, session_webhook.select_config, routes, prepared.context.get("repo_path")
+            )
+            if config is None:
+                return  # no route covers this repo
             waiting = state == SessionState.BLOCKED or self.needs_answer(session_name)
             reason, result_line = session_webhook.classify(prepared.text, waiting)
             if (
@@ -802,7 +807,7 @@ class IdleMonitor:
             if self._webhook_gen.get(session_name, 0) != generation:
                 return  # the session was deleted (and maybe re-created) meanwhile
             payload = session_webhook.build_payload(
-                session_name, reason, result_line, prepared.context
+                session_name, reason, result_line, prepared.context, config.route
             )
             await session_webhook.send(config, payload)
         except Exception as e:

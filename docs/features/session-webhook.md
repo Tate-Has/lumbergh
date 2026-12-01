@@ -1,28 +1,62 @@
 # Session-stop webhook
 
-Lumbergh can notify an outside bot when a Claude session stops, and say why. It is
-off unless a URL is configured.
+Lumbergh can notify outside bots when a Claude session stops, and say why. It is off
+unless at least one route is configured, and a stop whose repo matches no route sends
+nothing at all (no key lookup, no network).
 
-## Enable
+## Routes
 
-1. Set the URL (http or https) in settings: `PATCH /api/settings {"webhookUrl": "https://bot.example.com/hook"}`.
-   An empty string turns it off again.
-2. Optionally set a bearer key. It is **not** a setting, so it never reaches
-   `settings.json`, backups, or `GET /api/settings`:
-   - env var `LUMBERGH_WEBHOOK_KEY` (wins), or
-   - the file `~/.config/lumbergh/webhook_key` (`chmod 600` it).
+Settings holds `webhookRoutes: [{name, match, url}]`:
 
-   `GET /api/settings` only reports `webhookKeySet: true|false`. With a key, requests
-   carry `Authorization: Bearer <key>`; without one the header is omitted.
+- `name`: 1-64 characters of `A-Za-z0-9_-`, unique (names that differ only by punctuation
+  share an env var, so they count as duplicates).
+- `match`: a repo-path prefix such as `/home/me/src/camp`, matched on path-segment
+  boundaries (`/a/camp` matches `/a/camp/x`, never `/a/campaign`). Trailing slashes are
+  ignored and the longest matching prefix wins. The repo is the session's repo path (the
+  parent repo for worktree sessions).
+- `url`: http or https.
+- A route named `default` takes no `match` and catches every repo no other route claims.
+  Without a `default`, unmatched repos are not reported.
 
-   **The key is only sent to https URLs, or to `localhost` / loopback / private /
-   link-local literal IPs.** The settings API is unauthenticated when no password is set,
-   so otherwise anyone who could reach it could repoint the URL at their own host and
-   read the key. For a plain-http public host the POST goes out without the header and a
-   one-time warning (host only) says the key was withheld. Redirects are never followed.
+Routes are managed with `PATCH /api/settings {"webhookRoutes": [...]}`. The submitted list
+replaces the stored one. **A blank or omitted `url` on a route name that already exists
+keeps the stored URL**, so a UI can change `match` without being given the URL back. A new
+route must include a `url`.
 
-The URL itself may embed a token, so neither `GET` nor `PATCH /api/settings` returns it:
-you get `webhookUrlSet` (bool) and `webhookHost` instead. It is also excluded from backups.
+### Migration
+
+A previously stored single `webhookUrl` is folded into a route named `default` whenever
+settings are read (never overwriting existing routes). It is idempotent and loses nothing.
+
+## Keys
+
+The bearer key is never a setting, so it never reaches `settings.json`, backups, logs or
+any API response. Per route, in order:
+
+1. env var `LUMBERGH_WEBHOOK_KEY_<NAME>` (name uppercased, anything non-alphanumeric
+   becomes `_`; `my-repo` is `LUMBERGH_WEBHOOK_KEY_MY_REPO`)
+2. file `~/.config/lumbergh/webhook_keys/<name>` (`chmod 600` it)
+3. for the `default` route only: the legacy `LUMBERGH_WEBHOOK_KEY` env var, then
+   `~/.config/lumbergh/webhook_key`, so existing single-URL setups keep working
+
+Requests carry `Authorization: Bearer <key>`, or no header when there is no key.
+
+**The key is only sent to https URLs, or to `localhost` / loopback / private /
+link-local literal IPs.** The settings API is unauthenticated when no password is set, so
+otherwise anyone who could reach it could repoint a route at their own host and read the
+key. For a plain-http public host the POST goes out without the header and a warning
+(route and host only) says the key was withheld, once per route and host. Redirects are
+never followed.
+
+## Settings responses
+
+`GET` and `PATCH /api/settings` never return a secret value. Each route is reported as
+`{name, match, urlSet, host, keySet}`; the URL (it may embed a token) is not included.
+`passwordSet`, `cloudTokenSet`, `backupPassphraseSet` and, per AI provider, `apiKeySet`
+say whether a secret exists. The removed `password`, `cloudToken` and `backupPassphrase`
+fields are gone, AI `apiKey` is returned blank, and `webhookUrl`, `webhookUrlSet`,
+`webhookHost` and `webhookKeySet` no longer exist. A blank AI `apiKey` in a `PATCH` keeps
+the stored key. `webhookRoutes` and the legacy `webhookUrl` are excluded from backups.
 
 ## When it fires
 
@@ -41,6 +75,7 @@ send time; later changes do not trigger a second POST.
 ```json
 {
   "event": "session.stopped",
+  "route": "camp",
   "session": "port",
   "repo_path": "/home/me/src/port",
   "branch": "feat/thing",

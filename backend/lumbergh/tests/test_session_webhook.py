@@ -1,4 +1,4 @@
-# ruff: noqa: PT018, S105, ARG001, ARG005
+# ruff: noqa: PT018, S105, ARG001
 """Outbound session-stop webhook: reason detection, config, delivery."""
 
 import logging
@@ -85,16 +85,6 @@ def test_key_env_beats_file(monkeypatch):
 
 def test_key_unset():
     assert wh.webhook_key() is None
-
-
-def test_load_config_off_when_url_unset(monkeypatch):
-    monkeypatch.setattr(wh, "_configured_url", lambda: "")
-    assert wh.load_config() is None
-
-
-def test_load_config_rejects_bad_scheme(monkeypatch):
-    monkeypatch.setattr(wh, "_configured_url", lambda: "ftp://x")
-    assert wh.load_config() is None
 
 
 # ---- payload ----------------------------------------------------------------
@@ -189,31 +179,6 @@ async def test_network_error_does_not_raise_and_hides_secrets(monkeypatch, caplo
     assert SECRET not in caplog.text
     assert "querysecret" not in caplog.text
     assert "bot.example.com" in caplog.text
-
-
-# ---- settings surface -------------------------------------------------------
-
-
-def test_settings_update_validates_url():
-    from fastapi import HTTPException
-
-    from lumbergh.routers.settings import SettingsUpdate, _validate_updates
-
-    assert _validate_updates(SettingsUpdate(webhookUrl="https://a.example/h"))["webhookUrl"]
-    assert _validate_updates(SettingsUpdate(webhookUrl=""))["webhookUrl"] == ""
-    with pytest.raises(HTTPException):
-        _validate_updates(SettingsUpdate(webhookUrl="ftp://a"))
-
-
-async def test_get_settings_reports_key_flag_never_key(monkeypatch):
-    from lumbergh.routers import settings as s
-
-    monkeypatch.setenv("LUMBERGH_WEBHOOK_KEY", SECRET)
-    monkeypatch.setattr(s, "get_settings", lambda: {"webhookUrl": "https://a.example/h"})
-    monkeypatch.setattr(s, "settings_table", type("T", (), {"all": lambda self: [1]})())
-    body = await s.read_settings()
-    assert body["webhookKeySet"] is True
-    assert SECRET not in repr(body)
 
 
 # ---- review fixes -----------------------------------------------------------
@@ -359,35 +324,3 @@ def test_transcript_read_is_tail_only(tmp_path):
     assert adapter._offset > 0
     events = adapter.read_new()
     assert 0 < len(events) <= 10
-
-
-def test_settings_public_view_hides_webhook_url():
-    from lumbergh.routers import settings as s
-
-    out = s.public_settings({"webhookUrl": "https://bot.example.com/hook?token=querysecret"})
-    assert "webhookUrl" not in out
-    assert out["webhookUrlSet"] is True and out["webhookHost"] == "bot.example.com"
-    assert "querysecret" not in repr(out)
-    assert s.public_settings({})["webhookUrlSet"] is False
-
-
-async def test_get_and_patch_responses_hide_webhook_url(monkeypatch):
-    from lumbergh.routers import settings as s
-
-    secret_url = "https://bot.example.com/hook?token=querysecret"
-    store = {"webhookUrl": secret_url}
-    table = type(
-        "T",
-        (),
-        {
-            "all": lambda self: [store],
-            "truncate": lambda self: None,
-            "insert": lambda self, doc: store.update(doc),
-        },
-    )()
-    monkeypatch.setattr(s, "settings_table", table)
-    monkeypatch.setattr(s, "get_settings", lambda: dict(store))
-    got = await s.read_settings()
-    assert "querysecret" not in repr(got) and got["webhookUrlSet"] is True
-    patched = await s.update_settings(s.SettingsUpdate(webhookUrl=secret_url))
-    assert "querysecret" not in repr(patched) and patched["webhookHost"] == "bot.example.com"

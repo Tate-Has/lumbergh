@@ -18,7 +18,14 @@ from lumbergh.constants import CONFIG_DIR, PROJECTS_DIR, SESSIONS_DATA_DIR, SHAR
 logger = logging.getLogger(__name__)
 
 # Settings keys that are always stripped from backups (machine-specific or secret)
-_ALWAYS_STRIP = {"password", "cloudToken", "cloudUrl", "installationId", "webhookUrl"}
+_ALWAYS_STRIP = {
+    "password",
+    "cloudToken",
+    "cloudUrl",
+    "installationId",
+    "webhookUrl",
+    "webhookRoutes",
+}
 
 # Settings keys stripped unless user opts in to including API keys
 _API_KEY_PATHS = {"ai"}
