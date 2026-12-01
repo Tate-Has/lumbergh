@@ -27,7 +27,7 @@ from datetime import UTC, datetime
 
 import libtmux
 
-from lumbergh import question_detector, session_attention, session_identity
+from lumbergh import question_detector, session_attention, session_identity, session_webhook
 from lumbergh.constants import TMUX_CMD
 from lumbergh.db_utils import (
     get_session_data_db,
@@ -154,6 +154,19 @@ class IdleMonitor:
     # lets him go permanently deaf. Fifteen minutes is ~96 check-ins/day — cheap even for a
     # local model, and a check-in a few minutes late costs nothing at supervision scale.
     BILL_HEARTBEAT_INTERVAL_SECONDS = 900.0
+    # A session first seen by this process starts out WORKING purely as a bias (see
+    # _classify_burst). If it stops within this long of that, it is not a stop worth a
+    # webhook, or every backend restart would announce every idle session.
+    WEBHOOK_FIRST_SIGHTING_SECONDS = 15.0
+    # How often a deferred IDLE webhook checks whether the question detector has spoken.
+    WEBHOOK_QUESTION_POLL_SECONDS = 1.0
+    # Longest an IDLE webhook waits on the question detector before sending as-is.
+    WEBHOOK_QUESTION_MAX_WAIT_SECONDS = 60.0
+    # A stop re-arms only after this much continuous WORKING. A brief WORKING blip between
+    # two IDLEs (the pane flickers, a spinner redraws) is the same stop, not a new one.
+    WEBHOOK_REARM_WORKING_SECONDS = 15.0
+    # How often a stop that began mid-reshape-settling re-checks whether settling is over.
+    WEBHOOK_RECHECK_POLL_SECONDS = 1.0
 
     def __init__(self):
         self._fingerprints: dict[str, str] = {}
@@ -198,6 +211,15 @@ class IdleMonitor:
         # open — held one poll before being declared exited, so a transient
         # discovery miss can't fire a false "the worker died" wake.
         self._exit_pending: set[str] = set()
+        # Webhook debounce: targets whose current stop has already been reported (or
+        # deliberately skipped). Cleared when the target goes WORKING, which re-arms it.
+        self._webhook_handled: set[str] = set()
+        # Targets whose WORKING state began at first sighting rather than real activity.
+        self._webhook_first_sighting: set[str] = set()
+        self._webhook_tasks: set[asyncio.Task] = set()
+        # Bumped when a target is forgotten, so a task started for a deleted session can
+        # never send once a new session has taken the same name.
+        self._webhook_gen: dict[str, int] = {}
 
     def start(self) -> None:
         if self._task is None or self._task.done():
@@ -207,6 +229,8 @@ class IdleMonitor:
 
     def stop(self) -> None:
         self._running = False
+        for task in list(self._webhook_tasks):
+            task.cancel()
         if self._task:
             self._task.cancel()
             self._task = None
@@ -379,6 +403,9 @@ class IdleMonitor:
         self._needs_answer.pop(target, None)
         self._question_checked.discard(target)
         self._question_inflight.discard(target)
+        self._webhook_handled.discard(target)
+        self._webhook_first_sighting.discard(target)
+        self._webhook_gen[target] = self._webhook_gen.get(target, 0) + 1
         self._exit_pending.discard(target)
         self._context.pop(target, None)
         self._babysit_nudged_since.pop(target, None)
@@ -636,6 +663,7 @@ class IdleMonitor:
             )
         if state != old_state:
             logger.info(f"Session {session_name} state: {old_state.value} -> {state.value}")
+            working_for = self.state_since_seconds(session_name)
             self._record_state_change(session_name, state)
             await self._persist_state(session_name, state)
             settling = state is SessionState.IDLE and self._settling_after_reshape(session_name)
@@ -648,10 +676,142 @@ class IdleMonitor:
             else:
                 session_attention.clear_unseen(session_name)
             await session_attention.persist()
+            self._maybe_webhook(session_name, state, old_state, settling, working_for)
             if state == SessionState.IDLE:
                 await self._maybe_drive_babysit(session_name)
 
         self._update_question_detection(session_name, state)
+
+    def _maybe_webhook(
+        self,
+        session_name: str,
+        state: SessionState,
+        old_state: SessionState,
+        settling: bool,
+        previous_state_seconds: float | None,
+    ) -> None:
+        """Tell the outside bot a session stopped — once per stop, off the poll loop.
+
+        Runs only on state transitions, so an unchanged state never resends. A "stop"
+        is IDLE or BLOCKED. ERROR is deliberately *not* reported: the payload's reasons
+        (delivered/failed/waiting/idle) have no honest label for a rate limit or crash,
+        and ERROR flaps; it still counts as part of the stop for debounce purposes, so a
+        stop that wobbles IDLE -> ERROR -> IDLE reports once. The latch clears only when
+        the session goes back to WORKING (or another non-stopped state), so the next stop
+        reports again.
+        """
+        name = session_name
+        stopped = (SessionState.IDLE, SessionState.BLOCKED, SessionState.ERROR)
+        if state not in stopped:
+            # The latch is *not* cleared here: see WEBHOOK_REARM_WORKING_SECONDS.
+            if state == SessionState.WORKING and old_state == SessionState.UNKNOWN:
+                self._webhook_first_sighting.add(name)
+            else:
+                self._webhook_first_sighting.discard(name)
+            return
+        if (
+            old_state not in stopped
+            and old_state != SessionState.UNKNOWN
+            and (previous_state_seconds or 0) >= self.WEBHOOK_REARM_WORKING_SECONDS
+        ):
+            self._webhook_handled.discard(name)  # sustained work: this is a new stop
+        if state == SessionState.ERROR or name in self._webhook_handled:
+            return
+        generation = self._webhook_gen.get(name, 0)
+        # A post-reshape fake idle is not a stop (same rule as the attention flag). Left
+        # unlatched; but the state may stay put, so no later transition would report a
+        # real stop. Re-check once settling is over.
+        if settling:
+            self._spawn_webhook_task(self._recheck_after_settle(name, generation))
+            return
+        first_sighting = name in self._webhook_first_sighting
+        self._webhook_first_sighting.discard(name)
+        if old_state == SessionState.UNKNOWN or (
+            first_sighting
+            and previous_state_seconds is not None
+            and previous_state_seconds < self.WEBHOOK_FIRST_SIGHTING_SECONDS
+        ):
+            self._webhook_handled.add(name)  # baseline the stop we merely walked in on
+            return
+        self._webhook_handled.add(name)
+        self._spawn_webhook_task(self._run_webhook(name, state, generation))
+
+    def _spawn_webhook_task(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._webhook_tasks.add(task)
+        task.add_done_callback(self._webhook_tasks.discard)
+
+    async def _recheck_after_settle(self, name: str, generation: int) -> None:
+        """After reshape settling ends, report the stop if the session is still stopped."""
+        while self._settling_after_reshape(name):
+            await asyncio.sleep(self.WEBHOOK_RECHECK_POLL_SECONDS)
+        state = self._states.get(name)
+        if (
+            self._webhook_gen.get(name, 0) != generation
+            or state not in (SessionState.IDLE, SessionState.BLOCKED)
+            or name in self._webhook_handled
+        ):
+            return
+        self._webhook_handled.add(name)
+        await self._run_webhook(name, state, generation)
+
+    async def _await_question_verdict(self, session_name: str) -> None:
+        """Wait (bounded) for the question detector to finish its pass on this idle."""
+        deadline = time.time() + self.WEBHOOK_QUESTION_MAX_WAIT_SECONDS
+        while time.time() < deadline:
+            if self._states.get(session_name) != SessionState.IDLE:
+                return
+            if (
+                session_name in self._question_checked
+                and session_name not in self._question_inflight
+            ):
+                return
+            await asyncio.sleep(self.WEBHOOK_QUESTION_POLL_SECONDS)
+
+    async def _run_webhook(
+        self, session_name: str, state: SessionState, generation: int = 0
+    ) -> None:
+        """Work out why the session stopped and POST it. Never raises.
+
+        The reason is fixed at send time and the POST is the stop's only one: if the
+        question detector flips ``needs_answer`` afterwards, that is ignored. To keep
+        that from making "waiting" unreachable for IDLE stops, a plain-idle stop waits
+        (bounded) for the detector's verdict before sending, when detection is enabled.
+        DELIVERED:/FAILED: stops need no verdict and go out immediately.
+        """
+        try:
+            loop = asyncio.get_event_loop()
+            routes = await loop.run_in_executor(None, session_webhook.load_routes)
+            if not routes:
+                return  # webhook off: no transcript read, no key lookup, no network
+            prepared = await session_webhook.prepare(session_name)
+            config = await loop.run_in_executor(
+                None, session_webhook.select_config, routes, prepared.context.get("repo_path")
+            )
+            if config is None:
+                return  # no route covers this repo
+            waiting = state == SessionState.BLOCKED or self.needs_answer(session_name)
+            reason, result_line = session_webhook.classify(prepared.text, waiting)
+            if (
+                reason == "idle"
+                and state == SessionState.IDLE
+                and self._question_detection_enabled()
+            ):
+                await self._await_question_verdict(session_name)
+                if self._states.get(session_name) not in (SessionState.IDLE, SessionState.BLOCKED):
+                    return  # it started working again; this stop is gone
+                waiting = self._states.get(session_name) == SessionState.BLOCKED or (
+                    self.needs_answer(session_name)
+                )
+                reason, result_line = session_webhook.classify(prepared.text, waiting)
+            if self._webhook_gen.get(session_name, 0) != generation:
+                return  # the session was deleted (and maybe re-created) meanwhile
+            payload = session_webhook.build_payload(
+                session_name, reason, result_line, prepared.context, config.route
+            )
+            await session_webhook.send(config, payload)
+        except Exception as e:
+            logger.warning("Session webhook for %s failed: %s", session_name, type(e).__name__)
 
     async def _maybe_drive_babysit(self, session_name: str) -> None:
         """Let a babysit loop cycle a session that just went idle.

@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from lumbergh import bill as bill_bundle
+from lumbergh import session_webhook
 from lumbergh.db_utils import get_settings_db
 from lumbergh.git_identity import DEFAULT_LOOKBACK, DEFAULT_MAX_AGE_DAYS, MAX_LOOKBACK
 from lumbergh.providers import DEFAULT_PROVIDER, PROVIDERS
@@ -119,6 +120,13 @@ class BillSettings(BaseModel):
     harness: str | None = None
 
 
+class WebhookRouteUpdate(BaseModel):
+    name: str
+    match: str = ""
+    # Blank/omitted on an existing route name keeps the stored URL.
+    url: str | None = None
+
+
 class SettingsUpdate(BaseModel):
     repoSearchDir: str | None = None  # noqa: N815 - API field name
     gitGraphCommits: int | None = None  # noqa: N815 - API field name
@@ -140,6 +148,7 @@ class SettingsUpdate(BaseModel):
     showSessionDots: bool | None = None  # noqa: N815 - API field name
     scratchMaxAgeDays: int | None = None  # noqa: N815 - API field name
     questionDetectionEnabled: bool | None = None  # noqa: N815 - API field name
+    webhookRoutes: list[WebhookRouteUpdate] | None = None  # noqa: N815 - API field name
     ctrlVPastes: bool | None = None  # noqa: N815 - API field name
     bill: BillSettings | None = None
 
@@ -183,7 +192,7 @@ def get_settings() -> dict:
     _ensure_installation_id()
     all_settings = settings_table.all()
     stored = all_settings[0] if all_settings else {}
-    return deep_merge(_get_defaults(), stored)
+    return session_webhook.migrate_legacy(deep_merge(_get_defaults(), stored))
 
 
 def _is_ai_configured(settings: dict) -> bool:
@@ -204,28 +213,57 @@ def _is_ai_configured(settings: dict) -> bool:
     return bool(config.get("apiKey"))
 
 
+_SECRET_FIELDS = ("password", "cloudToken", "backupPassphrase")
+
+
+def _password_state(settings: dict) -> tuple[bool, str | None]:
+    env_pw = os.environ.get("LUMBERGH_PASSWORD", "").strip()
+    config_pw = str(settings.get("password") or "").strip()
+    return bool(env_pw or config_pw), ("env" if env_pw else ("config" if config_pw else None))
+
+
+def _public_ai(ai: dict) -> dict:
+    """AI settings with every provider's apiKey blanked and flagged via ``apiKeySet``."""
+    providers = {}
+    for pid, cfg in (ai.get("providers") or {}).items():
+        cfg = dict(cfg or {})
+        cfg["apiKeySet"] = bool(cfg.get("apiKey"))
+        if "apiKey" in cfg:
+            cfg["apiKey"] = ""
+        providers[pid] = cfg
+    return {**ai, "providers": providers}
+
+
+def public_settings(settings: dict) -> dict:
+    """``settings`` as safe to return to a client: no secret value, only ``<field>Set`` flags.
+
+    Covers password, cloudToken, backupPassphrase, AI provider apiKeys, and the webhook
+    routes (whose URLs may carry tokens; keys are never in settings at all).
+    """
+    out = {
+        k: v
+        for k, v in settings.items()
+        if k not in (*_SECRET_FIELDS, "webhookUrl", "webhookRoutes")
+    }
+    out["passwordSet"], out["passwordSource"] = _password_state(settings)
+    out["cloudTokenSet"] = bool(settings.get("cloudToken"))
+    out["backupPassphraseSet"] = bool(settings.get("backupPassphrase"))
+    if isinstance(settings.get("ai"), dict):
+        out["ai"] = _public_ai(settings["ai"])
+    out["webhookRoutes"] = session_webhook.public_routes(settings.get("webhookRoutes") or [])
+    return out
+
+
 @router.get("")
 async def read_settings():
-    """Get all settings."""
+    """Get all settings (secrets reported only as ``<field>Set`` flags)."""
     settings = get_settings()
     is_first_run = len(settings_table.all()) == 0
-
-    # Don't leak the password value — just report whether auth is configured
-    env_pw = os.environ.get("LUMBERGH_PASSWORD", "").strip()
-    config_pw = settings.get("password", "").strip()
-    password_source = "env" if env_pw else ("config" if config_pw else None)
-
-    # Strip secrets from response
-    response = {
-        k: v for k, v in settings.items() if k not in ("password", "cloudToken", "backupPassphrase")
-    }
     return {
-        **response,
+        **public_settings(settings),
         "isFirstRun": is_first_run,
         "aiConfigured": _is_ai_configured(settings),
         "agentProviders": PROVIDERS,
-        "passwordSet": bool(env_pw or config_pw),
-        "passwordSource": password_source,
     }
 
 
@@ -302,6 +340,19 @@ def _copy_optional_fields(updates: SettingsUpdate, update_data: dict[str, object
             update_data[field] = val.strip() if isinstance(val, str) else val
 
 
+def _resolve_webhook_routes(routes: list[WebhookRouteUpdate]) -> list[dict]:
+    stored = get_settings().get("webhookRoutes") or []
+    try:
+        return session_webhook.resolve_route_updates([r.model_dump() for r in routes], stored)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+def _copy_webhook_routes(updates: SettingsUpdate, update_data: dict[str, object]) -> None:
+    if updates.webhookRoutes is not None:
+        update_data["webhookRoutes"] = _resolve_webhook_routes(updates.webhookRoutes)
+
+
 def _validate_updates(updates: SettingsUpdate) -> dict[str, object]:
     """Validate and extract update data from a settings update request."""
     update_data: dict[str, object] = {}
@@ -340,6 +391,7 @@ def _validate_updates(updates: SettingsUpdate) -> dict[str, object]:
         update_data["tabVisibility"] = tv
 
     _copy_optional_fields(updates, update_data)
+    _copy_webhook_routes(updates, update_data)
 
     if updates.ai is not None:
         update_data["ai"] = _serialize_ai_update(updates.ai)
@@ -381,6 +433,10 @@ def _validate_bill_update(bill: BillSettings) -> dict:
 def _serialize_ai_update(ai: AISettings) -> dict:
     """Convert AI settings update to a plain dict."""
     ai_update = ai.model_dump(exclude_none=True)
+    # The API never shows a stored key, so a client cannot echo it back: blank means "keep".
+    for cfg in (ai_update.get("providers") or {}).values():
+        if isinstance(cfg, dict) and not cfg.get("apiKey"):
+            cfg.pop("apiKey", None)
     if "providers" in ai_update:
         ai_update["providers"] = {
             k: v.model_dump(exclude_none=True) if hasattr(v, "model_dump") else v
@@ -400,4 +456,4 @@ async def update_settings(updates: SettingsUpdate):
     settings_table.truncate()
     settings_table.insert(merged)
 
-    return get_settings()
+    return public_settings(get_settings())
